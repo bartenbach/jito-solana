@@ -9,6 +9,9 @@ use {
     },
 };
 
+const BASE_ID: &str = "0";
+const OVERRIDE_ID: &str = "10000";
+
 #[derive(Default)]
 pub struct SchedulerCountMetrics {
     interval: IntervalSchedulerCountMetrics,
@@ -22,11 +25,20 @@ impl SchedulerCountMetrics {
     }
 
     pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>) {
-        self.slot.maybe_report_and_reset(slot);
+        self.slot.maybe_report_and_reset(slot, BASE_ID);
+    }
+
+    pub fn maybe_report_and_reset_slot_with_override_id(&mut self, slot: Option<Slot>) {
+        self.slot.maybe_report_and_reset(slot, OVERRIDE_ID);
     }
 
     pub fn maybe_report_and_reset_interval(&mut self, should_report: bool) {
-        self.interval.maybe_report_and_reset(should_report);
+        self.interval.maybe_report_and_reset(should_report, BASE_ID);
+    }
+
+    pub fn maybe_report_and_reset_interval_with_override_id(&mut self, should_report: bool) {
+        self.interval
+            .maybe_report_and_reset(should_report, OVERRIDE_ID);
     }
 
     pub fn interval_has_data(&self) -> bool {
@@ -95,11 +107,12 @@ pub struct SchedulerCountMetricsInner {
 }
 
 impl IntervalSchedulerCountMetrics {
-    fn maybe_report_and_reset(&mut self, should_report: bool) {
+    fn maybe_report_and_reset(&mut self, should_report: bool, id: &str) {
         const REPORT_INTERVAL_MS: u64 = 1000;
         if self.interval.should_update(REPORT_INTERVAL_MS) {
             if should_report {
-                self.metrics.report("banking_stage_scheduler_counts", None);
+                self.metrics
+                    .report("banking_stage_scheduler_counts", None, id);
             }
             self.metrics.reset();
         }
@@ -107,12 +120,12 @@ impl IntervalSchedulerCountMetrics {
 }
 
 impl SlotSchedulerCountMetrics {
-    fn maybe_report_and_reset(&mut self, slot: Option<Slot>) {
+    fn maybe_report_and_reset(&mut self, slot: Option<Slot>, id: &str) {
         if self.slot != slot {
             // Only report if there was an assigned slot.
             if self.slot.is_some() {
                 self.metrics
-                    .report("banking_stage_scheduler_slot_counts", self.slot);
+                    .report("banking_stage_scheduler_slot_counts", self.slot, id);
             }
             self.metrics.reset();
             self.slot = slot;
@@ -121,7 +134,7 @@ impl SlotSchedulerCountMetrics {
 }
 
 impl SchedulerCountMetricsInner {
-    fn report(&self, name: &'static str, slot: Option<Slot>) {
+    fn report(&self, name: &'static str, slot: Option<Slot>, id: &str) {
         let &Self {
             num_received: Saturating(num_received),
             num_buffered: Saturating(num_buffered),
@@ -149,6 +162,7 @@ impl SchedulerCountMetricsInner {
         } = self;
         let mut datapoint = create_datapoint!(
             @point name,
+            "id" => id,
             ("num_received", num_received, i64),
             ("num_buffered", num_buffered, i64),
             ("num_scheduled", num_scheduled, i64),
@@ -285,11 +299,20 @@ impl SchedulerTimingMetrics {
     }
 
     pub fn maybe_report_and_reset_slot(&mut self, slot: Option<Slot>) {
-        self.slot.maybe_report_and_reset(slot);
+        self.slot.maybe_report_and_reset(slot, BASE_ID);
+    }
+
+    pub fn maybe_report_and_reset_slot_with_override_id(&mut self, slot: Option<Slot>) {
+        self.slot.maybe_report_and_reset(slot, OVERRIDE_ID);
     }
 
     pub fn maybe_report_and_reset_interval(&mut self, should_report: bool) {
-        self.interval.maybe_report_and_reset(should_report);
+        self.interval.maybe_report_and_reset(should_report, BASE_ID);
+    }
+
+    pub fn maybe_report_and_reset_interval_with_override_id(&mut self, should_report: bool) {
+        self.interval
+            .maybe_report_and_reset(should_report, OVERRIDE_ID);
     }
 }
 
@@ -326,11 +349,12 @@ pub struct SchedulerTimingMetricsInner {
 }
 
 impl IntervalSchedulerTimingMetrics {
-    fn maybe_report_and_reset(&mut self, should_report: bool) {
+    fn maybe_report_and_reset(&mut self, should_report: bool, id: &str) {
         const REPORT_INTERVAL_MS: u64 = 1000;
         if self.interval.should_update(REPORT_INTERVAL_MS) {
             if should_report {
-                self.metrics.report("banking_stage_scheduler_timing", None);
+                self.metrics
+                    .report("banking_stage_scheduler_timing", None, id);
             }
             self.metrics.reset();
         }
@@ -338,12 +362,12 @@ impl IntervalSchedulerTimingMetrics {
 }
 
 impl SlotSchedulerTimingMetrics {
-    fn maybe_report_and_reset(&mut self, slot: Option<Slot>) {
+    fn maybe_report_and_reset(&mut self, slot: Option<Slot>, id: &str) {
         if self.slot != slot {
             // Only report if there was an assigned slot.
             if self.slot.is_some() {
                 self.metrics
-                    .report("banking_stage_scheduler_slot_timing", self.slot);
+                    .report("banking_stage_scheduler_slot_timing", self.slot, id);
             }
             self.metrics.reset();
             self.slot = slot;
@@ -352,7 +376,7 @@ impl SlotSchedulerTimingMetrics {
 }
 
 impl SchedulerTimingMetricsInner {
-    fn report(&self, name: &'static str, slot: Option<Slot>) {
+    fn report(&self, name: &'static str, slot: Option<Slot>, id: &str) {
         let &Self {
             decision_time_us: Saturating(decision_time_us),
             receive_time_us: Saturating(receive_time_us),
@@ -365,6 +389,7 @@ impl SchedulerTimingMetricsInner {
         } = self;
         let mut datapoint = create_datapoint!(
             @point name,
+            "id" => id,
             ("decision_time_us", decision_time_us, i64),
             ("receive_time_us", receive_time_us, i64),
             ("buffer_time_us", buffer_time_us, i64),
@@ -457,6 +482,14 @@ impl SchedulingDetails {
     }
 
     pub fn maybe_report(&mut self) {
+        self.maybe_report_with_id(BASE_ID);
+    }
+
+    pub fn maybe_report_with_override_id(&mut self) {
+        self.maybe_report_with_id(OVERRIDE_ID);
+    }
+
+    fn maybe_report_with_id(&mut self, id: &str) {
         const REPORT_INTERVAL: Duration = Duration::from_millis(20);
         let now = Instant::now();
         if now.duration_since(self.last_report) > REPORT_INTERVAL {
@@ -468,6 +501,7 @@ impl SchedulingDetails {
                     self.sum_starting_buffer_size / self.num_schedule_calls;
                 datapoint_info!(
                     "scheduling_details",
+                    "id" => id,
                     ("num_schedule_calls", self.num_schedule_calls, i64),
                     ("min_starting_queue_size", self.min_starting_queue_size, i64),
                     ("max_starting_queue_size", self.max_starting_queue_size, i64),

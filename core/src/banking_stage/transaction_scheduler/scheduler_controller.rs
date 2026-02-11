@@ -143,10 +143,17 @@ where
                 timing_metrics.decision_time_us += decision_time_us;
             });
             let new_leader_slot = decision.bank().map(|b| b.slot());
-            self.count_metrics
-                .maybe_report_and_reset_slot(new_leader_slot);
-            self.timing_metrics
-                .maybe_report_and_reset_slot(new_leader_slot);
+            if self.bam_controller {
+                self.count_metrics
+                    .maybe_report_and_reset_slot_with_override_id(new_leader_slot);
+                self.timing_metrics
+                    .maybe_report_and_reset_slot_with_override_id(new_leader_slot);
+            } else {
+                self.count_metrics
+                    .maybe_report_and_reset_slot(new_leader_slot);
+                self.timing_metrics
+                    .maybe_report_and_reset_slot(new_leader_slot);
+            }
 
             if !self.bam_controller && most_recent_leader_slot != new_leader_slot {
                 self.container.flush_held_transactions();
@@ -195,14 +202,25 @@ where
             self.count_metrics.update(|count_metrics| {
                 count_metrics.update_priority_stats(priority_min_max);
             });
-            self.count_metrics
-                .maybe_report_and_reset_interval(should_report);
-            self.timing_metrics
-                .maybe_report_and_reset_interval(should_report);
-            self.worker_metrics
-                .iter()
-                .for_each(|metrics| metrics.maybe_report_and_reset());
-            self.scheduling_details.maybe_report();
+            if self.bam_controller {
+                self.count_metrics
+                    .maybe_report_and_reset_interval_with_override_id(should_report);
+                self.timing_metrics
+                    .maybe_report_and_reset_interval_with_override_id(should_report);
+                self.worker_metrics
+                    .iter()
+                    .for_each(|metrics| metrics.maybe_report_and_reset_with_override_id());
+                self.scheduling_details.maybe_report_with_override_id();
+            } else {
+                self.count_metrics
+                    .maybe_report_and_reset_interval(should_report);
+                self.timing_metrics
+                    .maybe_report_and_reset_interval(should_report);
+                self.worker_metrics
+                    .iter()
+                    .for_each(|metrics| metrics.maybe_report_and_reset());
+                self.scheduling_details.maybe_report();
+            }
         }
 
         Ok(())

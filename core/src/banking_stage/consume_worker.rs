@@ -1767,6 +1767,7 @@ fn backoff(idle_duration: Duration, sleep_duration: &Duration) -> Duration {
 /// done.
 pub struct ConsumeWorkerMetrics {
     id: String,
+    id_override: String,
     interval: AtomicInterval,
     has_data: AtomicBool,
 
@@ -1778,13 +1779,21 @@ pub struct ConsumeWorkerMetrics {
 impl ConsumeWorkerMetrics {
     /// Report and reset metrics iff the interval has elapsed and the worker did some work.
     pub fn maybe_report_and_reset(&self) {
+        self.maybe_report_and_reset_with_id(&self.id);
+    }
+
+    pub fn maybe_report_and_reset_with_override_id(&self) {
+        self.maybe_report_and_reset_with_id(&self.id_override);
+    }
+
+    fn maybe_report_and_reset_with_id(&self, id: &str) {
         const REPORT_INTERVAL_MS: u64 = 20;
         if self.interval.should_update(REPORT_INTERVAL_MS)
             && self.has_data.swap(false, Ordering::Relaxed)
         {
-            self.count_metrics.report_and_reset(&self.id);
-            self.timing_metrics.report_and_reset(&self.id);
-            self.error_metrics.report_and_reset(&self.id);
+            self.count_metrics.report_and_reset(id);
+            self.timing_metrics.report_and_reset(id);
+            self.error_metrics.report_and_reset(id);
         }
     }
 
@@ -1795,6 +1804,7 @@ impl ConsumeWorkerMetrics {
     pub(crate) fn new(id: u32) -> Self {
         Self {
             id: id.to_string(),
+            id_override: id.saturating_add(10_000).to_string(),
             interval: AtomicInterval::default(),
             has_data: AtomicBool::new(false),
             count_metrics: ConsumeWorkerCountMetrics::default(),
