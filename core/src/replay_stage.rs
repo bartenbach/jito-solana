@@ -1050,29 +1050,65 @@ impl ReplayStage {
 
                         let mut vote_banks = vec![];
                         let mut pop_expired = true;
-                        if delta > 64 {
-                            // Not threshold voting, so just vote on the proposed bank
-                            vote_banks.push(vote_bank.clone());
+                        let adaptive_mode = tower.get_adaptive_mode();
+
+                        // Determine whether to use threshold voting based on mode
+                        let use_threshold = if delta > 64 {
+                            // Too far behind root, skip threshold logic
                             info!(
                                 "skipping threshold voting heaviest slot {} current root {}",
                                 heaviest_slot, current_root
                             );
-                        } else if let Some(threshold_ahead_count) =
-                            tower.get_threshold_ahead_count()
-                        {
-                            // If threshold voting is enabled ...
-                            // The most recent voted slot will be needed
-                            let most_recent_voted_slot = tower.last_voted_slot().clone();
-                            // Find the newest mostly_confirmed_bank on vote_bank's fork
+                            false
+                        } else if adaptive_mode == 2 || tower.get_threshold_ahead_count().is_none() {
+                            // Mode 2 (disabled) or no config: vanilla voting
+                            false
+                        } else if adaptive_mode == 0 {
+                            // Mode 0: always-on threshold (original behavior)
+                            true
+                        } else {
+                            // Mode 1 (adaptive): only use threshold during fork contention
+                            let has_skip = vote_bank.slot() > vote_bank.parent_slot() + 1;
+                            let last_voted = tower.last_voted_slot();
+                            let fork_switch_detected = last_voted
+                                .map(|lv| {
+                                    ancestors
+                                        .get(&vote_bank.slot())
+                                        .map(|anc| !anc.contains(&lv) && lv != vote_bank.slot())
+                                        .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            let active_slots = bank_forks.read().unwrap().active_bank_slots();
+                            let has_competing_forks = active_slots.len() > 1
+                                && active_slots.iter().any(|s| {
+                                    ancestors
+                                        .get(s)
+                                        .map(|anc| !anc.contains(&vote_bank.slot()))
+                                        .unwrap_or(false)
+                                });
+                            let contention_detected =
+                                has_skip || fork_switch_detected || has_competing_forks;
+                            if contention_detected {
+                                datapoint_info!(
+                                    "vote-optimizer-contention",
+                                    ("slot", vote_bank.slot(), i64),
+                                    ("has_skip", has_skip, bool),
+                                    ("fork_switch", fork_switch_detected, bool),
+                                    ("competing_forks", has_competing_forks, bool),
+                                );
+                            }
+                            contention_detected
+                        };
+
+                        if use_threshold {
+                            let threshold_ahead_count = tower.get_threshold_ahead_count().unwrap();
+                            let most_recent_voted_slot = tower.last_voted_slot();
                             if let Some(mostly_confirmed_bank) =
                                 ReplayStage::first_mostly_confirmed_bank(
                                     vote_bank.clone(),
                                     &progress,
                                 )
                             {
-                                // If there is a prior vote, then take all banks between the most recently voted slot and
-                                // the new mostly_confirmed_bank, but not including either (the mostly_confirmed bank will
-                                // be included in the extend below).
                                 if let Some(most_recent_voted_slot) = most_recent_voted_slot {
                                     if let Some(mostly_confirmed_bank_parent) =
                                         mostly_confirmed_bank.parent()
@@ -1084,10 +1120,6 @@ impl ReplayStage {
                                     }
                                 }
 
-                                // Also take the mostly_confirmed bank plus threshold_ahead_count banks after it, up to
-                                // vote_bank.  If mostly_confirmed_bank is at or before the most recently voted slot, then
-                                // slots already voted on will be included, but will be removed by the filter operation
-                                // that follows this.
                                 vote_banks.extend(
                                     ReplayStage::banks_between_and_including(
                                         mostly_confirmed_bank.slot(),
@@ -1098,22 +1130,13 @@ impl ReplayStage {
                                     .collect::<Vec<Arc<Bank>>>(),
                                 );
 
-                                // Filter out:
-                                // 1. Already-voted-on banks
-                                // 2. Any banks which can't be voted on because they are locked out
-                                // 3. If there is a "skip ahead threshold", all votes after a skip if the first vote after
-                                //    the skip doesn't meet the threshold.
-                                // 4. All except the first 31 votes that aren't filtered by 1 - 3.
                                 let after_skip_threshold = tower.get_after_skip_threshold();
-
                                 let mut filtered_vote_banks = vec![];
                                 let mut filtered_vote_slots = vec![];
                                 for bank in &vote_banks {
-                                    // 1
                                     if bank.slot() <= most_recent_voted_slot.unwrap_or(0) {
                                         continue;
                                     }
-                                    // 2
                                     if tower.is_locked_out_including(
                                         bank.slot(),
                                         ancestors.get(&bank.slot()).unwrap(),
@@ -1125,7 +1148,6 @@ impl ReplayStage {
                                         );
                                         continue;
                                     }
-                                    // 3
                                     if bank.slot()
                                         > (bank.parent().map(|parent| parent.slot()).unwrap_or(0)
                                             + 1)
@@ -1162,16 +1184,12 @@ impl ReplayStage {
                                         }
                                     }
                                     filtered_vote_banks.push(bank.clone());
-                                    // 4
                                     if filtered_vote_banks.len() == 31 {
                                         break;
                                     }
                                     filtered_vote_slots.push(bank.slot());
                                 }
 
-                                // Now filter out any banks which would increase lockout past the most recently
-                                // confirmed slot on this fork to > 64.  Remove the newest first so that they can
-                                // be voted on later if they end up being votable.
                                 if !filtered_vote_banks.is_empty() {
                                     let first_slot_to_not_lock_out =
                                         ReplayStage::last_confirmed_slot(vote_bank, &progress) + 65;
@@ -1190,18 +1208,12 @@ impl ReplayStage {
                                 }
                                 vote_banks = filtered_vote_banks;
 
-                                // If there are no banks included, then check to see if there are more than
-                                // threshold_escape_count banks since the last voted bank that have not been voted on yet.
-                                // If there are, vote for the oldest not voted on bank, so as not to get too far behind
-                                // the cluster and miss voting opportunities.
                                 if vote_banks.is_empty() {
                                     if let Some(threshold_escape_count) =
                                         tower.get_threshold_escape_count()
                                     {
                                         if let Some(most_recent_voted_slot) = most_recent_voted_slot
                                         {
-                                            // Get all banks that could be voted on, which doesn't include banks that
-                                            // can't be voted on because they would be locked out
                                             let mut unvoted_banks = vec![];
                                             let mut unvoted_slots = vec![];
                                             for bank in ReplayStage::banks_between_and_including(
@@ -1228,7 +1240,6 @@ impl ReplayStage {
                                                 vote_banks.push(unvoted_banks[0].clone());
                                             }
                                         } else {
-                                            // Else have never voted; in this case, just vote on the proposed bank
                                             info!(
                                                 "vote-optimizer never voted, so voting on {}",
                                                 vote_bank.slot()
@@ -1238,14 +1249,9 @@ impl ReplayStage {
                                     }
                                 }
 
-                                // Now expire votes from the tower's vote_state if they are on a different fork than the
-                                // votes.  Expiring only these votes is only allowed with VoteStateUpdate, which no longer
-                                // requires expiration of on-fork votes.
                                 if let Some(last_new_vote) = vote_banks.last() {
                                     let ancestors = ancestors.get(&last_new_vote.slot()).unwrap();
                                     while let Some(vote) = tower.vote_state.last_lockout() {
-                                        // If the vote is not an ancestor of the bank, then we must have just
-                                        // switched forks away from it, so remove it from the tower
                                         if !ancestors.contains(&vote.slot()) {
                                             info!("vote-optimizer purged {}", vote.slot());
                                             tower.vote_state.votes.pop_back();
@@ -1254,13 +1260,23 @@ impl ReplayStage {
                                         }
                                     }
                                 }
-                                // Arrange for process_next_vote_slot() to be called with a flag telling it not to do
-                                // any popping since if there was any popping to be done, we already did it.
                                 pop_expired = false;
                             }
+
+                            datapoint_info!(
+                                "vote-optimizer-threshold",
+                                ("slot", vote_bank.slot(), i64),
+                                ("batch_size", vote_banks.len(), i64),
+                                ("mode", adaptive_mode as i64, i64),
+                            );
                         } else {
-                            // Not threshold voting, so just vote on the proposed bank
+                            // Vanilla voting: vote on the proposed bank immediately
                             vote_banks.push(vote_bank.clone());
+                            datapoint_info!(
+                                "vote-optimizer-vanilla",
+                                ("slot", vote_bank.slot(), i64),
+                                ("mode", adaptive_mode as i64, i64),
+                            );
                         }
 
                         if !vote_banks.is_empty() {
@@ -2762,7 +2778,6 @@ impl ReplayStage {
                 datapoint_info!("replay_stage-voted_empty_bank", ("slot", bank.slot(), i64));
             }
             new_slots.push(bank.slot());
-            new_slots.push(bank.slot());
             let new_root = tower.record_bank_vote(bank, pop_expired);
 
             if let Some(new_root) = new_root {
@@ -2833,6 +2848,12 @@ impl ReplayStage {
             update_commitment_cache_time.stop();
             replay_timing.update_commitment_cache_us += update_commitment_cache_time.as_us();
         }
+        datapoint_info!(
+            "vote-optimizer-voted",
+            ("batch_size", new_slots.len(), i64),
+            ("first_slot", new_slots.first().copied().unwrap_or(0) as i64, i64),
+            ("last_slot", new_slots.last().copied().unwrap_or(0) as i64, i64),
+        );
         info!("voting for window: {:?}", new_slots);
         Self::push_vote(
             banks.last().unwrap(),

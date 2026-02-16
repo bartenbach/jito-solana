@@ -236,6 +236,8 @@ pub struct Tower {
     threshold_ahead_count: Option<u8>,
     after_skip_threshold: Option<u8>,
     threshold_escape_count: Option<u8>,
+    /// Voting mode: 0 = always-on threshold, 1 = adaptive/contention-only, 2 = disabled (vanilla)
+    adaptive_mode: u8,
     last_config_check_seconds: u64,
     last_vote_seconds: u64,
 }
@@ -256,8 +258,9 @@ impl Default for Tower {
             threshold_ahead_count: None,
             after_skip_threshold: None,
             threshold_escape_count: None,
+            adaptive_mode: 1,
             last_config_check_seconds: 0,
-            last_vote_seconds: 0
+            last_vote_seconds: 0,
         };
         // VoteState::root_slot is ensured to be Some in Tower
         tower.vote_state.root_slot = Some(Slot::default());
@@ -301,8 +304,9 @@ impl From<Tower1_14_11> for Tower {
             threshold_ahead_count: None,
             after_skip_threshold: None,
             threshold_escape_count: None,
+            adaptive_mode: 1,
             last_config_check_seconds: 0,
-            last_vote_seconds: 0
+            last_vote_seconds: 0,
         }
     }
 }
@@ -325,8 +329,9 @@ impl From<Tower1_7_14> for Tower {
             threshold_ahead_count: None,
             after_skip_threshold: None,
             threshold_escape_count: None,
+            adaptive_mode: 1,
             last_config_check_seconds: 0,
-            last_vote_seconds: 0
+            last_vote_seconds: 0,
         }
     }
 }
@@ -614,11 +619,7 @@ impl Tower {
     }
 
     pub fn is_mostly_confirmed_threshold_enabled(&self) -> bool {
-        if let Some(_) = self.mostly_confirmed_threshold {
-            true
-        } else {
-            false
-        }
+        self.mostly_confirmed_threshold.is_some() && self.adaptive_mode != 2
     }
 
     pub fn is_slot_mostly_confirmed(
@@ -751,115 +752,104 @@ impl Tower {
     }
 
     pub fn update_config(&mut self) {
-        // Use this opportunity to possibly load new value for mostly_confirmed_threshold
         let config_check_seconds = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()
             .map_or(0, |x| x.as_secs());
-        if config_check_seconds >= (self.last_config_check_seconds + 60) {
-            // Format of mostly_confirmed_threshold:
-            // a.float b.int c.int d.int
-            // a is threshold - no slot that hasn't already achieved this vote weight will be voted on, except for
-            //   slots in the "vote ahead of threshold" region, unless the escape hatch distance has been reached
-            // b is "vote ahead of threshold" - how many slots ahead of the threshold slot to vote, regardless of
-            //   vote weight.  Reduces vote latency.
-            // c controls what stake weighted vote percentage is required on a slot after there have been skips.  It
-            //   must be one of these values:
-            //   0 -- no restriction
-            //   1 -- a slot after a skip has to have mostly_confirmed_threshold before it will be voted on
-            //   2 -- a slot after a skip has to be confirmed already before it will be voted on
-            // d is "escape hatch distance".  This is the number of slots of non-voting while waiting for threshold
-            //   to just vote anyway.  This is an escape hatch to allow network progress even if threshold is not
-            //   being achieved.  Without this, there could be deadlock if all validators ran this voting strategy
-            //   beacuse if multiple forks happen at once, it's possible for all forks to end up with less than
-            //   the threshold vote and no validator would ever switch forks.
-            warn!("Checking for change to mostly_confirmed_threshold");
-            self.last_config_check_seconds = config_check_seconds;
-            match read_to_string(&Path::new("./mostly_confirmed_threshold")) {
-                Ok(s) => {
-                    let split = s
-                        .strip_suffix("\n")
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .collect::<Vec<&str>>();
-                    match split.get(0).unwrap_or(&"").parse::<f64>() {
-                        Ok(threshold) => {
-                            if let Some(mostly_confirmed_threshold) =
-                                self.mostly_confirmed_threshold
-                            {
-                                if mostly_confirmed_threshold != threshold {
-                                    self.mostly_confirmed_threshold = Some(threshold);
-                                    warn!("Using new mostly_confirmed_threshold: {}", threshold);
-                                }
-                            } else {
-                                self.mostly_confirmed_threshold = Some(threshold);
-                                warn!("Using new mostly_confirmed_threshold: {}", threshold);
-                            }
-                        }
-                        _ => {
-                            warn!("Using NO mostly_confirmed_threshold");
-                            self.mostly_confirmed_threshold = None;
+        if config_check_seconds < (self.last_config_check_seconds + 60) {
+            return;
+        }
+        // Format of mostly_confirmed_threshold:
+        // <threshold:f64> <ahead_count:u8> <after_skip:u8> <escape_count:u8> [mode:u8]
+        //
+        // threshold: minimum stake-weighted vote fraction before voting on a slot
+        // ahead_count: how many slots ahead of the threshold-confirmed slot to vote
+        // after_skip: controls voting after a leader skip (0=none, 1=must be mostly confirmed, 2=must be confirmed)
+        // escape_count: how many slots of non-voting before voting anyway (deadlock escape)
+        // mode (optional, default 1):
+        //   0 = always-on threshold voting (original behavior)
+        //   1 = adaptive: threshold only during detected fork contention (default)
+        //   2 = disabled: vanilla voting only
+        warn!("Checking for change to mostly_confirmed_threshold");
+        self.last_config_check_seconds = config_check_seconds;
+        match read_to_string(Path::new("./mostly_confirmed_threshold")) {
+            Ok(s) => {
+                let trimmed = s.trim();
+                let split: Vec<&str> = trimmed.split_whitespace().collect();
+
+                // Parse threshold (param 0)
+                match split.first().and_then(|v| v.parse::<f64>().ok()) {
+                    Some(threshold) => {
+                        if self.mostly_confirmed_threshold != Some(threshold) {
+                            warn!("Using new mostly_confirmed_threshold: {}", threshold);
+                            self.mostly_confirmed_threshold = Some(threshold);
                         }
                     }
-                    match split.get(1).unwrap_or(&"").parse::<u8>() {
-                        Ok(count) => {
-                            if let Some(already_count) = self.threshold_ahead_count {
-                                if already_count != count {
-                                    self.threshold_ahead_count = Some(count);
-                                    warn!("Using new threshold_ahead_count: {}", count);
-                                }
-                            } else {
-                                self.threshold_ahead_count = Some(count);
-                                warn!("Using new threshold_ahead_count: {}", count);
-                            }
-                        }
-                        _ => {
-                            warn!("Using NO threshold_ahead_count");
-                            self.threshold_ahead_count = None;
-                        }
-                    }
-                    match split.get(2).unwrap_or(&"").parse::<u8>() {
-                        Ok(threshold) => {
-                            if let Some(already_after_skip_threshold) = self.after_skip_threshold {
-                                if already_after_skip_threshold != threshold {
-                                    self.after_skip_threshold = Some(threshold);
-                                    warn!("Using new after_skip_threshold: {}", threshold);
-                                }
-                            } else {
-                                self.after_skip_threshold = Some(threshold);
-                                warn!("Using new after_skip_threshold: {}", threshold);
-                            }
-                        }
-                        _ => {
-                            warn!("Using NO after_skip_threshold");
-                            self.after_skip_threshold = None;
-                        }
-                    }
-                    match split.get(3).unwrap_or(&"").parse::<u8>() {
-                        Ok(escape) => {
-                            if let Some(already_escape) = self.threshold_escape_count {
-                                if already_escape != escape {
-                                    self.threshold_escape_count = Some(escape);
-                                    warn!("Using new threshold_escape_count: {}", escape);
-                                }
-                            } else {
-                                self.threshold_escape_count = Some(escape);
-                                warn!("Using new threshold_escape_count: {}", escape);
-                            }
-                        }
-                        _ => {
-                            warn!("Using NO threshold_escape_count");
-                            self.threshold_escape_count = None;
-                        }
+                    None => {
+                        warn!("Using NO mostly_confirmed_threshold");
+                        self.mostly_confirmed_threshold = None;
                     }
                 }
-                _ => {
-                    warn!("Using NO mostly_confirmed_threshold, threshold_ahead_count, after_skip_threshold, or threshold_escape_count");
-                    self.mostly_confirmed_threshold = None;
-                    self.threshold_ahead_count = None;
-                    self.after_skip_threshold = None;
-                    self.threshold_escape_count = None;
+
+                // Parse ahead_count (param 1)
+                match split.get(1).and_then(|v| v.parse::<u8>().ok()) {
+                    Some(count) => {
+                        if self.threshold_ahead_count != Some(count) {
+                            warn!("Using new threshold_ahead_count: {}", count);
+                            self.threshold_ahead_count = Some(count);
+                        }
+                    }
+                    None => {
+                        warn!("Using NO threshold_ahead_count");
+                        self.threshold_ahead_count = None;
+                    }
                 }
+
+                // Parse after_skip_threshold (param 2)
+                match split.get(2).and_then(|v| v.parse::<u8>().ok()) {
+                    Some(threshold) => {
+                        if self.after_skip_threshold != Some(threshold) {
+                            warn!("Using new after_skip_threshold: {}", threshold);
+                            self.after_skip_threshold = Some(threshold);
+                        }
+                    }
+                    None => {
+                        warn!("Using NO after_skip_threshold");
+                        self.after_skip_threshold = None;
+                    }
+                }
+
+                // Parse escape_count (param 3)
+                match split.get(3).and_then(|v| v.parse::<u8>().ok()) {
+                    Some(escape) => {
+                        if self.threshold_escape_count != Some(escape) {
+                            warn!("Using new threshold_escape_count: {}", escape);
+                            self.threshold_escape_count = Some(escape);
+                        }
+                    }
+                    None => {
+                        warn!("Using NO threshold_escape_count");
+                        self.threshold_escape_count = None;
+                    }
+                }
+
+                // Parse adaptive_mode (param 4, optional, default 1)
+                let new_mode = split.get(4).and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
+                if self.adaptive_mode != new_mode {
+                    warn!(
+                        "Using new adaptive_mode: {} (0=always-on, 1=adaptive, 2=disabled)",
+                        new_mode
+                    );
+                    self.adaptive_mode = new_mode;
+                }
+            }
+            _ => {
+                warn!("Config file not found; disabling threshold voting (mode=2)");
+                self.mostly_confirmed_threshold = None;
+                self.threshold_ahead_count = None;
+                self.after_skip_threshold = None;
+                self.threshold_escape_count = None;
+                self.adaptive_mode = 2;
             }
         }
     }
@@ -874,6 +864,10 @@ impl Tower {
 
     pub fn get_threshold_escape_count(&self) -> Option<u8> {
         return self.threshold_escape_count;
+    }
+
+    pub fn get_adaptive_mode(&self) -> u8 {
+        self.adaptive_mode
     }
 
     fn record_bank_vote_and_update_lockouts(
