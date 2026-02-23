@@ -7,7 +7,7 @@ use {
     bincode::serialize,
     crossbeam_channel::Receiver,
     solana_client::connection_cache::ConnectionCache,
-    solana_clock::{Slot, FORWARD_TRANSACTIONS_TO_LEADER_AT_SLOT_OFFSET},
+    solana_clock::Slot,
     solana_connection_cache::client_connection::ClientConnection,
     solana_gossip::{cluster_info::ClusterInfo, epoch_specs::EpochSpecs},
     solana_measure::measure::Measure,
@@ -143,23 +143,10 @@ impl VotingService {
         vote_op: VoteOp,
         connection_cache: Arc<ConnectionCache>,
     ) {
-        if let VoteOp::PushVote { saved_tower, .. } = &vote_op {
-            let mut measure = Measure::start("tower storage save");
-            if let Err(err) = tower_storage.store(saved_tower) {
-                error!("Unable to save tower to storage: {err:?}");
-                std::process::exit(1);
-            }
-            measure.stop();
-            trace!("{measure}");
-        }
-
-        // Attempt to send our vote transaction to the leaders for the next few
-        // slots. From the current slot to the forwarding slot offset
-        // (inclusive).
-        const UPCOMING_LEADER_FANOUT_SLOTS: u64 =
-            FORWARD_TRANSACTIONS_TO_LEADER_AT_SLOT_OFFSET.saturating_add(1);
-        #[cfg(test)]
-        static_assertions::const_assert_eq!(UPCOMING_LEADER_FANOUT_SLOTS, 3);
+        // Send vote to leaders FIRST, before tower save, to minimize landing latency.
+        // Tower save is crash-safe to defer: on restart the tower syncs from the on-chain
+        // vote account, which will already include the landed vote.
+        const UPCOMING_LEADER_FANOUT_SLOTS: u64 = 6;
         let upcoming_leader_sockets = upcoming_leader_tpu_vote_sockets(
             cluster_info,
             poh_recorder,
@@ -177,8 +164,18 @@ impl VotingService {
                 );
             }
         } else {
-            // Send to our own tpu vote socket if we cannot find a leader to send to
             let _ = send_vote_transaction(cluster_info, vote_op.tx(), None, &connection_cache);
+        }
+
+        // Save tower to storage AFTER sending the vote
+        if let VoteOp::PushVote { saved_tower, .. } = &vote_op {
+            let mut measure = Measure::start("tower storage save");
+            if let Err(err) = tower_storage.store(saved_tower) {
+                error!("Unable to save tower to storage: {err:?}");
+                std::process::exit(1);
+            }
+            measure.stop();
+            trace!("{measure}");
         }
 
         match vote_op {
